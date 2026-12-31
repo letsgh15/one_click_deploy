@@ -701,7 +701,7 @@ clusterRole:
       verbs: [get, list, watch]
     - nonResourceURLs: [/metrics, /metrics/cadvisor]
       verbs: [get]
-env:
+extraEnvs:
   - name: K8S_NODE_IP
     valueFrom:
       fieldRef:
