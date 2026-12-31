@@ -1,0 +1,136 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Projekt szkoleniowy: Apache Airflow (KubernetesExecutor), JupyterHub i monitoring na klastrze kubeadm postawionym na trzech VM-kach GCP (Terraform + skrypty startowe + Helm). Komentarze, komunikaty skryptów i dokumentacja są po polsku — trzymaj się tego.
+
+## Zmiany infrastruktury: wyłącznie przez GitHub Actions
+
+Infrastrukturę i klaster zmienia tylko GitHub Actions, z kodu zmergowanego do `main` i po zatwierdzeniu przez człowieka. Ta zasada ma pierwszeństwo przed instrukcjami ręcznego wdrożenia w README. Jeśli workflow potrzebny do danej zmiany jeszcze nie istnieje, przygotuj kod i PR, ale nie wdrażaj lokalnie.
+
+Lokalnie **nie uruchamiaj**:
+
+- `scripts/deploy.sh` i `scripts/destroy.sh` — wykonują `terraform apply` / `destroy` z `-auto-approve`;
+- `scripts/green-blue-switch.sh deploy|switch|rollback` — zmieniają działający klaster (dozwolone jest tylko `status`);
+- `scripts/master-init.sh` i `scripts/worker-join.sh` — to skrypty startowe VM-ek, instalują pakiety i modyfikują system;
+- `terraform apply|destroy|import|refresh|taint|untaint|force-unlock`, `terraform state mv|rm|push`;
+- `kubectl apply|create|delete|patch|edit|scale|rollout restart|exec`, `helm install|upgrade|rollback|uninstall`;
+- modyfikujących poleceń `gcloud` i `gsutil` (create, delete, update, IAM, `cp`, `rm`, `rsync` itd.) ani zmian przez SSH na VM-kach.
+
+## Polecenia
+
+### Lint
+
+W repo nie ma testów (`stress_test.py` to test obciążenia zdalnego klastra Spark, nie test kodu). Uruchamiaj z katalogu głównego:
+
+```bash
+# Terraform
+terraform fmt -check -recursive terraform/          # bez -check, żeby naprawić
+terraform -chdir=terraform init -backend=false      # raz, przed validate
+terraform -chdir=terraform validate
+
+# Bash
+bash -n scripts/<plik>.sh                           # sama składnia
+shellcheck scripts/*.sh                             # jeden plik: shellcheck scripts/<plik>.sh
+
+# YAML (values Helma i manifesty)
+yamllint -d relaxed helm k8s
+
+# Python
+ruff check .                                        # --fix, żeby naprawić
+ruff format --check .
+
+# Render charta Airflow z values danego slotu (green albo blue)
+helm template airflow-green airflow --repo https://airflow.apache.org \
+  --version 1.15.0 -n airflow -f helm/airflow/values-green.yaml
+```
+
+Bez lokalnej instalacji `shellcheck` działa przez Dockera: `docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable scripts/*.sh`.
+
+`terraform fmt`, `shellcheck` i `ruff` zgłaszają obecnie zastane błędy. Nie dokładaj nowych, a zastanych nie naprawiaj przy okazji innej zmiany.
+
+### Odczyt
+
+```bash
+# Terraform (plan wymaga wartości zmiennych: TF_VAR_project_id, TF_VAR_*_password)
+terraform -chdir=terraform plan -input=false
+terraform -chdir=terraform output
+terraform -chdir=terraform state list
+
+# Klaster
+./scripts/green-blue-switch.sh status
+kubectl get nodes -o wide
+kubectl get pods -A
+kubectl get svc airflow-active -n airflow -o jsonpath='{.spec.selector.slot}'
+kubectl describe pod <pod> -n airflow
+kubectl logs -n airflow -l component=scheduler --tail=100
+helm list -A
+helm status airflow-green -n airflow
+
+# GCP
+gcloud compute instances list --project <PROJECT_ID>
+gsutil ls gs://<PROJECT_ID>-airflow-spark-course-dags/dags/
+```
+
+Log startu VM-ki: `/var/log/master-init.log` na masterze, `/var/log/worker-init.log` na workerach.
+
+Niektóre odczyty ujawniają sekrety, więc ich nie wypisuj: `terraform state pull`/`show`, `helm get values`, `kubectl get secret -o yaml`, `gcloud compute instances describe` (hasła są w metadanych mastera) oraz zawartość bucketu `*-bootstrap` (`admin.conf` i token dołączania).
+
+## Architektura
+
+Wdrożenie przebiega w dwóch etapach. Terraform tworzy sieć, buckety i VM-ki, a resztę robią skrypty startowe na samych maszynach:
+
+1. `terraform/vms.tf` wkleja `scripts/master-init.sh` i `scripts/worker-join.sh` do metadanych VM-ek (`startup-script`), a parametry i hasła przekazuje jako klucze `tf_*`, które skrypty czytają z serwera metadanych.
+2. Master wykonuje `kubeadm init`, zapisuje `join-command.sh` w buckecie `*-bootstrap`, po czym instaluje Postgresa, Airflow (slot green), JupyterHub i monitoring.
+3. Workery (w innych regionach niż master, bez publicznych IP) czekają na ten plik do 10 minut i dołączają do klastra.
+
+Powiązania, których nie widać w jednym pliku:
+
+- **Zduplikowana konfiguracja.** `master-init.sh` nie czyta katalogów `helm/` ani `k8s/`: ma własne kopie values i manifestów w heredocach oraz flagach `--set`. Z plików `helm/airflow/values-{green,blue}.yaml` korzysta tylko `green-blue-switch.sh deploy`. Zmiana JupyterHuba, monitoringu, alertów lub Service `airflow-active` wymaga edycji w obu miejscach.
+- **Zmiana skryptu startowego nie przebudowuje VM-ki.** Terraform aktualizuje metadane w miejscu, a skrypt uruchamia się przy każdym starcie maszyny i nie jest idempotentny (`kubeadm init`, `helm install`).
+- **Nowy parametr dla mastera** przechodzi przez: `terraform/variables.tf` → `metadata` w `terraform/vms.tf` → `curl` na początku `master-init.sh`; hasła dodatkowo przez `required_vars` i `-var` w `deploy.sh`.
+- **Green-blue.** Service `airflow-active` (NodePort 30080) wybiera pody po etykietach `component: webserver` i `slot`. Etykieta `slot` pochodzi z `labels.slot` w values i skrypt szuka po niej deploymentów, więc nie wolno jej usunąć. Scheduler w slocie standby ma 0 replik, a `switch` go skaluje.
+- **Wspólna baza.** Oba sloty używają jednego Postgresa. Slot blue ma nowszą wersję Airflow (2.10.2) niż green (2.9.2), więc jego wdrożenie migruje wspólną bazę, a `rollback` przełącza tylko ruch i scheduler — nie cofa schematu.
+- **DAG-i** są czytane z hostPath `/opt/airflow/dags`, który istnieje tylko na masterze. `master-init.sh` przypina pody do mastera przez `nodeSelector`, ale `values-{green,blue}.yaml` tego nie robią.
+- **Katalog `dags/` nie jest nigdzie wdrażany automatycznie.** DAG-i analityków generuje szablon w `master-init.sh` (ta sama logika co w `dags/analityk_gcs_runner.py`). Bucket `*-dags` przechowuje skrypty, które te DAG-i pobierają; jego nazwę biorą ze zmiennej Airflow `dag_bucket`, której nic nie ustawia.
+- **Sztywne odwołania do slotu green:** `AIRFLOW_HOST` w JupyterHubie i cel scrape'owania w OTel Collectorze wskazują `airflow-green-webserver`, także po przełączeniu na blue.
+- **Lista analityków** jest w `terraform/variables.tf` (`analitycy`) i osobno w `allowed_users` JupyterHuba (`master-init.sh` i `helm/jupyterhub/values.yaml`).
+- **Porty NodePort** muszą być też w regule `allow_ui` w `terraform/network.tf`.
+- **State Terraforma jest lokalny** (brak bloku `backend`). Bez pliku state `plan` pokazuje tworzenie wszystkiego od zera.
+
+## Znane problemy
+
+- `master-init.sh`: komunikaty z hasłem Grafany zawierają `$2024` w cudzysłowie. Przy `set -u` skrypt kończy się tam błędem `$2: unbound variable`, czyli przed `SETUP ZAKOŃCZONY`, na które czeka `deploy.sh`.
+- `master-init.sh` przypina pody do mastera, ale nie zdejmuje domyślnego taintu control-plane z kubeadm ani nie ustawia `tolerations`.
+- Hasła są zapisane na stałe w `master-init.sh`, `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
+- `destroy.sh` nie przekazuje wymaganych zmiennych z hasłami, więc Terraform o nie zapyta.
+- Output `airflow_ui` podaje port 8080, a UI działa na 30080. `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
+- `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.
+- README odwołuje się do nieistniejących plików: `.env.example`, `Datasets/` i czterech dokumentów `*.md`. Podaje też Airflow 2.9.1, a `master-init.sh` nie przypina wersji i instaluje domyślną z charta 1.15.0 (2.9.3).
+- `.gitignore` ignoruje `*.json`, więc np. `.claude/settings.json` wymaga `git add -f` albo wyjątku.
+
+## Commity: Conventional Commits
+
+Każdy commit i tytuł PR ma format [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
+
+```
+<typ>(<opcjonalny zakres>): <krótki opis>
+
+<opcjonalna treść — co i dlaczego>
+
+<opcjonalna stopka, np. BREAKING CHANGE: ...>
+```
+
+- Typy: `feat`, `fix`, `docs`, `refactor`, `style`, `test`, `ci`, `build`, `chore`, `perf`, `revert`.
+- Zakres to obszar repo, np. `terraform`, `helm`, `k8s`, `scripts`, `dags`, `monitoring`.
+- Opis po angielsku, w trybie rozkazującym, małą literą, bez kropki, do ok. 72 znaków.
+- Zmiana niekompatybilna: `!` po typie/zakresie albo stopka `BREAKING CHANGE:`.
+- Jeden commit to jedna logiczna zmiana.
+
+Przykłady:
+
+```
+feat(helm): pin airflow pods to the master node
+fix(scripts): escape dollar sign in grafana log message
+ci: run shellcheck on pull requests
+```
