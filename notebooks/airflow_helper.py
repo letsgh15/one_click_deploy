@@ -17,10 +17,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-AIRFLOW_HOST = os.environ.get("AIRFLOW_HOST", "http://airflow-webserver.airflow.svc.cluster.local:8080")
-DAG_BUCKET   = os.environ.get("DAG_BUCKET", "")
-_ANALITYK     = os.environ.get("JUPYTERHUB_USER", "analityk01")
-_PASS        = _ANALITYK + "Pass123!"
+AIRFLOW_HOST = os.environ.get(
+    "AIRFLOW_HOST", "http://airflow-webserver.airflow.svc.cluster.local:8080"
+)
+DAG_BUCKET = os.environ.get("DAG_BUCKET", "")
+_ANALITYK = os.environ.get("JUPYTERHUB_USER", "analityk01")
+_PASS = _ANALITYK + "Pass123!"
 
 
 def _token() -> str:
@@ -33,6 +35,7 @@ def _token() -> str:
 
 def _api(method: str, path: str, body: dict = None) -> dict:
     import base64
+
     creds = base64.b64encode(f"{_ANALITYK}:{_PASS}".encode()).decode()
     req = urllib.request.Request(
         f"{AIRFLOW_HOST}/api/v1{path}",
@@ -52,11 +55,12 @@ def upload(local_path: str) -> str:
         raise RuntimeError("DAG_BUCKET nie ustawiony — sprawdź zmienne środowiskowe")
     name = Path(local_path).name
     blob = f"dags/{_ANALITYK}/{name}"
-    url  = f"https://storage.googleapis.com/upload/storage/v1/b/{DAG_BUCKET}/o?uploadType=media&name={blob}"
+    url = f"https://storage.googleapis.com/upload/storage/v1/b/{DAG_BUCKET}/o?uploadType=media&name={blob}"
     with open(local_path, "rb") as f:
         data = f.read()
     req = urllib.request.Request(
-        url, data=data,
+        url,
+        data=data,
         headers={"Authorization": f"Bearer {_token()}", "Content-Type": "text/plain"},
         method="POST",
     )
@@ -67,8 +71,11 @@ def upload(local_path: str) -> str:
 
 def trigger(script_name: str) -> str:
     """Odpala DAG analityk_run_script. Zwraca dag_run_id."""
-    result = _api("POST", "/dags/analityk_run_script/dagRuns",
-                  {"conf": {"analityk_id": _ANALITYK, "script_name": script_name}})
+    result = _api(
+        "POST",
+        "/dags/analityk_run_script/dagRuns",
+        {"conf": {"analityk_id": _ANALITYK, "script_name": script_name}},
+    )
     run_id = result["dag_run_id"]
     print(f"DAG uruchomiony → {AIRFLOW_HOST}/dags/analityk_run_script/grid")
     return run_id

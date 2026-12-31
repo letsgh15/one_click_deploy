@@ -115,7 +115,7 @@ clusterRole:
       verbs: [get]
 
 # Zmienne środowiskowe wstrzykiwane do Collectora
-env:
+extraEnvs:
   - name: K8S_NODE_IP
     valueFrom:
       fieldRef:

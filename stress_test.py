@@ -2,15 +2,16 @@
 Stress test klastra Spark — symuluje N analityków połączonych jednocześnie.
 Każdy analityk uruchamia CPU-heavy job (Pi Monte Carlo + aggregacje na dużym DF).
 """
+
+import sys
 import threading
 import time
-import sys
 from datetime import datetime
 
-MASTER_IP   = "34.38.35.111"
+MASTER_IP = "34.38.35.111"
 AUTH_SECRET = "Zk8#Xp3$mV7@nQ2!rT9wL4"
-N_ANALITYCY  = int(sys.argv[1]) if len(sys.argv) > 1 else 8
-ROWS        = 5_000_000  # wierszy per job
+N_ANALITYCY = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+ROWS = 5_000_000  # wierszy per job
 
 results = {}
 lock = threading.Lock()
@@ -25,18 +26,14 @@ def analityk_job(analityk_id: str):
     detail = ""
 
     try:
-        spark = (
-            SparkSession.builder
-            .remote(f"sc://{MASTER_IP}:15002")
-            .getOrCreate()
-        )
+        spark = SparkSession.builder.remote(f"sc://{MASTER_IP}:15002").getOrCreate()
 
         # Job 1: Pi szacowanie (Monte Carlo) — DataFrame API
         df_pi = spark.range(ROWS).select(
             (F.rand() * 2 - 1).alias("x"),
             (F.rand() * 2 - 1).alias("y"),
         )
-        inside = df_pi.filter(F.col("x")**2 + F.col("y")**2 < 1).count()
+        inside = df_pi.filter(F.col("x") ** 2 + F.col("y") ** 2 < 1).count()
         pi = 4.0 * inside / ROWS
 
         # Job 2: Aggregacje na syntetycznym DF
@@ -63,15 +60,17 @@ def analityk_job(analityk_id: str):
     with lock:
         results[analityk_id] = {"status": status, "elapsed": elapsed, "detail": detail}
         done = sum(1 for r in results.values() if r["status"] in ("OK", "ERR"))
-        print(f"  [{done:>2}/{N_ANALITYCY}] {analityk_id:12s} {status}  {elapsed:6.1f}s  {detail}")
+        print(
+            f"  [{done:>2}/{N_ANALITYCY}] {analityk_id:12s} {status}  {elapsed:6.1f}s  {detail}"
+        )
 
 
 def main():
-    print(f"\n{'='*65}")
+    print(f"\n{'=' * 65}")
     print(f"Stress test: {N_ANALITYCY} równoległych analityków × {ROWS:,} wierszy")
     print(f"Cluster:     sc://{MASTER_IP}:15002")
     print(f"Start:       {datetime.now().strftime('%H:%M:%S')}")
-    print(f"{'='*65}")
+    print(f"{'=' * 65}")
 
     threads = []
     t_start = time.time()
@@ -89,14 +88,14 @@ def main():
         t.join(timeout=300)
 
     total = time.time() - t_start
-    ok  = sum(1 for r in results.values() if r["status"] == "OK")
+    ok = sum(1 for r in results.values() if r["status"] == "OK")
     err = sum(1 for r in results.values() if r["status"] == "ERR")
     avg = sum(r["elapsed"] for r in results.values()) / len(results) if results else 0
 
-    print(f"\n{'='*65}")
+    print(f"\n{'=' * 65}")
     print(f"Wynik:   {ok} OK  /  {err} ERR  z {N_ANALITYCY} analityków")
     print(f"Czas:    łączny {total:.1f}s  |  średni job {avg:.1f}s")
-    print(f"{'='*65}\n")
+    print(f"{'=' * 65}\n")
 
     if err:
         print("Błędy:")

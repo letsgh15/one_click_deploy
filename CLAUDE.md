@@ -34,33 +34,34 @@ Reguły dopasowują tekst polecenia, więc nie są granicą bezpieczeństwa: nie
 
 ### Lint
 
-W repo nie ma testów (`stress_test.py` to test obciążenia zdalnego klastra Spark, nie test kodu). Uruchamiaj z katalogu głównego:
+W repo nie ma testów (`stress_test.py` to test obciążenia zdalnego klastra Spark, nie test kodu). Na PR-ach do `main` lint uruchamia `.github/workflows/lint.yml`; tam są przypięte wersje narzędzi, a inne workflowy mogą go wywołać przez `workflow_call`. Musi działać bez sekretów. Lokalnie uruchamiaj z katalogu głównego:
 
 ```bash
 # Terraform
 terraform fmt -check -recursive terraform/          # bez -check, żeby naprawić
 terraform -chdir=terraform init -backend=false      # raz, przed validate
 terraform -chdir=terraform validate
+(cd terraform && tflint --init && tflint)           # konfiguracja: terraform/.tflint.hcl
 
 # Bash
 bash -n scripts/<plik>.sh                           # sama składnia
-shellcheck scripts/*.sh                             # jeden plik: shellcheck scripts/<plik>.sh
+shellcheck --severity=warning scripts/*.sh          # jeden plik: podaj jego ścieżkę zamiast *.sh
 
 # YAML (values Helma i manifesty)
-yamllint -d relaxed helm k8s
+yamllint -d relaxed --no-warnings helm k8s .github
 
-# Python
+# Python (konfiguracja: ruff.toml)
 ruff check .                                        # --fix, żeby naprawić
 ruff format --check .
 
-# Render charta Airflow z values danego slotu (green albo blue)
+# Render charta z values, tu slot green (CI renderuje wszystkie charty)
 helm template airflow-green airflow --repo https://airflow.apache.org \
   --version 1.15.0 -n airflow -f helm/airflow/values-green.yaml
 ```
 
-Bez lokalnej instalacji `shellcheck` działa przez Dockera: `docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable scripts/*.sh`.
+Bez lokalnej instalacji `shellcheck` działa przez Dockera: `docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 --severity=warning scripts/*.sh`.
 
-`terraform fmt`, `shellcheck` i `ruff` zgłaszają obecnie zastane błędy. Nie dokładaj nowych, a zastanych nie naprawiaj przy okazji innej zmiany.
+Wersje chartów są wpisane w trzech miejscach: `master-init.sh`, `green-blue-switch.sh` (Airflow) i `lint.yml`. Zmieniaj je razem. Lint renderuje tylko pliki z `helm/`, więc nie wykryje błędu w kopiach values wklejonych w `master-init.sh`.
 
 ### Odczyt
 
@@ -105,7 +106,7 @@ Powiązania, których nie widać w jednym pliku:
 - **Green-blue.** Service `airflow-active` (NodePort 30080) wybiera pody po etykietach `component: webserver` i `slot`. Etykieta `slot` pochodzi z `labels.slot` w values i skrypt szuka po niej deploymentów, więc nie wolno jej usunąć. Scheduler w slocie standby ma 0 replik, a `switch` go skaluje.
 - **Wspólna baza.** Oba sloty używają jednego Postgresa. Slot blue ma nowszą wersję Airflow (2.10.2) niż green (2.9.2), więc jego wdrożenie migruje wspólną bazę, a `rollback` przełącza tylko ruch i scheduler — nie cofa schematu.
 - **DAG-i** są czytane z hostPath `/opt/airflow/dags`, który istnieje tylko na masterze. `master-init.sh` przypina pody do mastera przez `nodeSelector`, ale `values-{green,blue}.yaml` tego nie robią.
-- **Katalog `dags/` nie jest nigdzie wdrażany automatycznie.** DAG-i analityków generuje szablon w `master-init.sh` (ta sama logika co w `dags/analityk_gcs_runner.py`). Bucket `*-dags` przechowuje skrypty, które te DAG-i pobierają; jego nazwę biorą ze zmiennej Airflow `dag_bucket`, której nic nie ustawia.
+- **Katalog `dags/` nie jest nigdzie wdrażany automatycznie.** DAG-i analityków generuje szablon w `master-init.sh` (ta sama logika co w `dags/analityk_gcs_runner.py`). Bucket `*-dags` przechowuje skrypty, które te DAG-i pobierają; jego nazwę biorą ze zmiennej Airflow `dag_bucket`, której nic nie ustawia (`master-init.sh` nie czyta metadanej `tf_dag_bucket`).
 - **Sztywne odwołania do slotu green:** `AIRFLOW_HOST` w JupyterHubie i cel scrape'owania w OTel Collectorze wskazują `airflow-green-webserver`, także po przełączeniu na blue.
 - **Lista analityków** jest w `terraform/variables.tf` (`analitycy`) i osobno w `allowed_users` JupyterHuba (`master-init.sh` i `helm/jupyterhub/values.yaml`).
 - **Porty NodePort** muszą być też w regule `allow_ui` w `terraform/network.tf`.
@@ -113,9 +114,9 @@ Powiązania, których nie widać w jednym pliku:
 
 ## Znane problemy
 
-- `master-init.sh`: komunikaty z hasłem Grafany zawierają `$2024` w cudzysłowie. Przy `set -u` skrypt kończy się tam błędem `$2: unbound variable`, czyli przed `SETUP ZAKOŃCZONY`, na które czeka `deploy.sh`.
 - `master-init.sh` przypina pody do mastera, ale nie zdejmuje domyślnego taintu control-plane z kubeadm ani nie ustawia `tolerations`.
-- Hasła są zapisane na stałe w `master-init.sh`, `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
+- Hasła są zapisane na stałe w `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
+- Hasło admina JupyterHuba (`JUPYTERHUB_ADMIN_PASSWORD`) nie jest nigdzie używane: DummyAuthenticator ma jedno wspólne hasło, to dla analityków.
 - `destroy.sh` nie przekazuje wymaganych zmiennych z hasłami, więc Terraform o nie zapyta.
 - Output `airflow_ui` podaje port 8080, a UI działa na 30080. `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
 - `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.

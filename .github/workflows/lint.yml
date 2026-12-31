@@ -1,0 +1,143 @@
+name: Lint
+
+# Działa bez sekretów repozytorium, więc także na PR-ach z forków.
+# Inne workflowy mogą go użyć jako bramki przez `uses: ./.github/workflows/lint.yml`.
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TFLINT_VERSION: "v0.66.0" # wersja pluginu google: terraform/.tflint.hcl
+  PYTHON_VERSION: "3.11"
+  RUFF_VERSION: "0.17.8"
+  YAMLLINT_VERSION: "1.38.0"
+  SHELLCHECK_VERSION: "v0.12.0"
+  ACTIONLINT_VERSION: "1.7.12"
+  HELM_VERSION: "v3.22.2"
+
+jobs:
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: terraform fmt
+        run: terraform fmt -check -diff -recursive terraform/
+
+      - name: terraform validate
+        run: |
+          terraform -chdir=terraform init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=terraform validate
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        working-directory: terraform
+        env:
+          # Wbudowany token tylko do odczytu — omija limit zapytań przy pobieraniu pluginu.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint --format=compact
+
+  python:
+    name: Python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Instalacja ruff
+        run: pip install "ruff==${RUFF_VERSION}"
+
+      - name: ruff check
+        run: ruff check --output-format=github .
+
+      - name: ruff format
+        run: ruff format --check --diff .
+
+  shell:
+    name: Bash i workflowy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt \
+            "koalaman/shellcheck:${SHELLCHECK_VERSION}" --severity=warning scripts/*.sh
+
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            "rhysd/actionlint:${ACTIONLINT_VERSION}" -color
+
+  helm:
+    name: YAML i Helm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Instalacja yamllint
+        run: pip install "yamllint==${YAMLLINT_VERSION}"
+
+      - name: yamllint
+        run: yamllint -d relaxed --no-warnings helm k8s .github
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      # Wersje chartów muszą zgadzać się z master-init.sh i green-blue-switch.sh.
+      - name: helm template
+        run: |
+          render() {
+            local name="$1" chart="$2" repo="$3" version="$4" values="$5"
+            echo "==> $name ($chart $version)"
+            helm template "$name" "$chart" --repo "$repo" --version "$version" \
+              --values "$values" > /dev/null
+          }
+          airflow=https://airflow.apache.org
+          render airflow-green airflow "$airflow" 1.15.0 helm/airflow/values-green.yaml
+          render airflow-blue airflow "$airflow" 1.15.0 helm/airflow/values-blue.yaml
+          render jupyterhub jupyterhub https://hub.jupyter.org/helm-chart/ 3.3.7 \
+            helm/jupyterhub/values.yaml
+          render kube-prom kube-prometheus-stack \
+            https://prometheus-community.github.io/helm-charts 61.3.0 \
+            helm/monitoring/kube-prometheus-values.yaml
+          render loki loki-stack https://grafana.github.io/helm-charts 2.10.2 \
+            helm/monitoring/loki-values.yaml
+          render otel-collector opentelemetry-collector \
+            https://open-telemetry.github.io/opentelemetry-helm-charts 0.97.1 \
+            helm/monitoring/otel-collector-values.yaml

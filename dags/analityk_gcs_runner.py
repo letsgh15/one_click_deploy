@@ -1,11 +1,14 @@
-from airflow import DAG
-from airflow.operators.bash import BashOperator
-from airflow.operators.python import PythonOperator
-from airflow.models.param import Param
 from datetime import datetime
 
+from airflow import DAG
+from airflow.models.param import Param
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
 
-def _download_from_gcs(bucket: str, analityk_id: str, script_name: str, run_dir: str) -> None:
+
+def _download_from_gcs(
+    bucket: str, analityk_id: str, script_name: str, run_dir: str
+) -> None:
     import json
     import os
     import urllib.request
@@ -34,8 +37,12 @@ with DAG(
     start_date=datetime(2024, 1, 1),
     catchup=False,
     params={
-        "analityk_id": Param("analityk01", type="string", description="Login analityka"),
-        "script_name": Param("script.py", type="string", description="Nazwa pliku w GCS"),
+        "analityk_id": Param(
+            "analityk01", type="string", description="Login analityka"
+        ),
+        "script_name": Param(
+            "script.py", type="string", description="Nazwa pliku w GCS"
+        ),
     },
     tags=["admin"],
     # Widoczny tylko dla admina — analitycy mają własne DAGi run_script_analitykXX
@@ -43,7 +50,6 @@ with DAG(
         "Admin": {"can_read", "can_edit", "can_delete"},
     },
 ) as dag:
-
     download = PythonOperator(
         task_id="download_from_gcs",
         python_callable=_download_from_gcs,
