@@ -248,7 +248,7 @@ cd terraform
 # Inicjalizacja (state leży w GCS)
 terraform init \
   -backend-config="bucket=$TF_STATE_BUCKET" \
-  -backend-config="prefix=terraform/state"
+  -backend-config="prefix=one-click-deploy/state"
 
 # Plan zmian — projekt i hasła przekaż jako zmienne TF_VAR_*
 export TF_VAR_project_id="$PROJECT_ID"
@@ -272,13 +272,13 @@ Workflow **Deploy** (`.github/workflows/deploy.yml`) uruchamia się ręcznie: Ac
 | Pole | Domyślnie | Działanie |
 |------|-----------|-----------|
 | `run_apply` | wyłączone | Po zatwierdzeniu w environment `production` wykonuje zapisany plan |
-| `run_smoke_test` | wyłączone | Sprawdza, czy Airflow, JupyterHub, Grafana i Prometheus odpowiadają |
+| `run_smoke_test` | wyłączone | Sprawdza bucket na DAG-i i czeka, aż `http://<IP>:30080/health` zgłosi gotowość |
 
 Oba działają tylko na `main`. Smoke test łączy się z runnera GitHuba, więc wymaga, żeby `allowed_cidr` go wpuszczał.
 
 **Konfiguracja przed pierwszym uruchomieniem (administrator):**
 
-1. Utwórz prywatny bucket GCS na state, z włączonym wersjonowaniem. State i zapisane plany zawierają hasła, więc ogranicz do niego dostęp.
+1. Utwórz prywatny bucket GCS na state, z włączonym wersjonowaniem. State zawiera hasła, więc ogranicz do niego dostęp. Bucket może być wspólny z innym projektem, jeśli każdy używa własnego prefixu (tutaj `one-click-deploy/state`).
 2. Jeśli istnieje lokalny plik `terraform/terraform.tfstate`, przenieś go. Bez tego CI zaplanuje utworzenie całej infrastruktury od nowa:
 
    ```bash
@@ -286,7 +286,7 @@ Oba działają tylko na `main`. Smoke test łączy się z runnera GitHuba, więc
    cp terraform.tfstate ~/terraform.tfstate.przed-migracja
    terraform init -migrate-state \
      -backend-config="bucket=$TF_STATE_BUCKET" \
-     -backend-config="prefix=terraform/state"
+     -backend-config="prefix=one-click-deploy/state"
    terraform state list   # powinno pokazać istniejące zasoby
    ```
 
@@ -300,6 +300,7 @@ Oba działają tylko na `main`. Smoke test łączy się z runnera GitHuba, więc
 | `WIF_SERVICE_ACCOUNT` | sekret | E-mail konta usługi dla CI |
 | `TF_STATE_BUCKET` | sekret | Nazwa bucketu na state |
 | `GCP_PROJECT_ID` | sekret | GCP Project ID |
+| `PLAN_ENCRYPTION_KEY` | sekret | Losowy klucz szyfrujący artefakt z planem, np. z `openssl rand -base64 48` |
 | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_ANALYST_PASSWORD` | sekret | Hasła Airflow |
 | `JUPYTERHUB_ADMIN_PASSWORD`, `JUPYTERHUB_ANALYST_PASSWORD` | sekret | Hasła JupyterHub |
 | `GRAFANA_ADMIN_PASSWORD` | sekret | Hasło Grafany |

@@ -67,7 +67,7 @@ Wersje chartów są wpisane w trzech miejscach: `master-init.sh`, `green-blue-sw
 
 ```bash
 # Terraform (plan wymaga wartości zmiennych: TF_VAR_project_id, TF_VAR_*_password)
-terraform -chdir=terraform init -backend-config="bucket=<BUCKET_NA_STATE>" -backend-config="prefix=terraform/state"
+terraform -chdir=terraform init -backend-config="bucket=<BUCKET_NA_STATE>" -backend-config="prefix=one-click-deploy/state"
 terraform -chdir=terraform plan -input=false
 terraform -chdir=terraform output
 terraform -chdir=terraform state list
@@ -96,9 +96,11 @@ Niektóre odczyty ujawniają sekrety, więc ich nie wypisuj: `terraform state pu
 Tylko `workflow_dispatch`: `lint` → `plan` → `apply` → `smoke-test`. Bez zaznaczonych pól kończy się na planie. `apply` (`run_apply`) i `smoke-test` (`run_smoke_test`) działają tylko na `main`, a `apply` czeka na zatwierdzenie w environment `production`. Lista sekretów i kroki administratora są w README.
 
 - Job `plan` przerywa wdrożenie, gdy `production` nie ma wymaganych recenzentów, bo GitHub tworzy brakujące environment bez ochrony. Nie usuwaj tej kontroli.
-- Plan zawiera hasła jawnym tekstem, a repo jest publiczne. Przekazuj go przez bucket na state (`plans/`), nigdy przez `upload-artifact`.
+- Plan zawiera hasła jawnym tekstem, a repo jest publiczne. Artefakt `tfplan` (retencja 1 dzień) jest dlatego szyfrowany przez `gpg` kluczem `PLAN_ENCRYPTION_KEY`. Nigdy nie wysyłaj go bez szyfrowania.
 - `apply` wykonuje zapisany plan. Nie dodawaj przed nim `terraform refresh`, bo unieważni plan. Po nieudanym `apply` uruchom workflow od nowa, a nie sam nieudany job.
-- Smoke test to `scripts/smoke-test.sh <master-ip>`; tylko odczytuje endpointy HTTP. Po `apply` czeka do 30 minut na `master-init.sh`.
+- Logi są publiczne. `apply` ucina listę outputów Terraforma i wypisuje tylko te wymienione w kroku „Outputy”.
+- Smoke test to `scripts/smoke-test.sh <master-ip> <dag-bucket>`: sprawdza bucket i odpytuje `:30080/health`, niczego nie zmienia. Po `apply` czeka do 30 minut na `master-init.sh`.
+- Prefix state musi być unikalny w buckecie. Ten sam bucket i prefix w dwóch projektach to wspólny state, czyli plan usunięcia cudzych zasobów.
 - Wersja Terraforma jest wpisana w `lint.yml` i `deploy.yml`, a prefix state w `deploy.yml` i `scripts/tf-env.sh`. Zmieniaj je razem.
 
 ## Architektura
@@ -129,7 +131,7 @@ Powiązania, których nie widać w jednym pliku:
 - `master-init.sh` przypina pody do mastera, ale nie zdejmuje domyślnego taintu control-plane z kubeadm ani nie ustawia `tolerations`.
 - Hasła są zapisane na stałe w `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
 - Hasło admina JupyterHuba (`JUPYTERHUB_ADMIN_PASSWORD`) nie jest nigdzie używane: DummyAuthenticator ma jedno wspólne hasło, to dla analityków.
-- Output `airflow_ui` podaje port 8080, a UI działa na 30080. `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
+- Output `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
 - `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.
 - README odwołuje się do nieistniejących plików: `.env.example`, `Datasets/` i czterech dokumentów `*.md`. Podaje też Airflow 2.9.1, a `master-init.sh` nie przypina wersji i instaluje domyślną z charta 1.15.0 (2.9.3).
 - `.gitignore` ignoruje `*.json`. Wyjątkami są `helm/**/*.json` i `.claude/settings.json`; inne pliki JSON wymagają kolejnego wyjątku. `.claude/settings.local.json` celowo pozostaje ignorowany.
