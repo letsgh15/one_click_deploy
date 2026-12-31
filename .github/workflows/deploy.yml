@@ -1,0 +1,219 @@
+name: Deploy
+
+# Bez zaznaczonych pól: lint i plan. Apply i smoke test działają tylko na main.
+on:
+  workflow_dispatch:
+    inputs:
+      run_apply:
+        description: "Wykonaj terraform apply (wymaga zatwierdzenia w environment production)"
+        type: boolean
+        default: false
+      run_smoke_test:
+        description: "Sprawdź, czy Airflow, JupyterHub i monitoring odpowiadają"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Jedno wdrożenie naraz; trwającego nie przerywamy.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+  TF_STATE_PREFIX: terraform/state
+
+jobs:
+  lint:
+    name: Lint
+    uses: ./.github/workflows/lint.yml
+
+  plan:
+    name: Terraform plan
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # odczyt reguł environment
+      id-token: write # logowanie do GCP przez OIDC
+    outputs:
+      plan_uri_suffix: ${{ steps.upload.outputs.suffix }}
+    env:
+      TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+      TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+      TF_VAR_airflow_admin_password: ${{ secrets.AIRFLOW_ADMIN_PASSWORD }}
+      TF_VAR_airflow_analyst_password: ${{ secrets.AIRFLOW_ANALYST_PASSWORD }}
+      TF_VAR_jupyterhub_admin_password: ${{ secrets.JUPYTERHUB_ADMIN_PASSWORD }}
+      TF_VAR_jupyterhub_analyst_password: ${{ secrets.JUPYTERHUB_ANALYST_PASSWORD }}
+      TF_VAR_grafana_admin_password: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+    steps:
+      # Brakujący sekret daje pusty tekst, a Terraform przyjąłby go jako hasło.
+      - name: Sprawdź konfigurację
+        env:
+          WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+        run: |
+          missing=0
+          for name in WIF_PROVIDER WIF_SERVICE_ACCOUNT TF_STATE_BUCKET \
+            TF_VAR_project_id TF_VAR_ssh_public_key \
+            TF_VAR_airflow_admin_password TF_VAR_airflow_analyst_password \
+            TF_VAR_jupyterhub_admin_password TF_VAR_jupyterhub_analyst_password \
+            TF_VAR_grafana_admin_password; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Brak wartości dla $name (sekrety i zmienne: README, sekcja o GitHub Actions)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      # GitHub tworzy brakujące environment bez ochrony, więc apply ruszyłby bez pytania.
+      - name: Sprawdź, czy production wymaga zatwierdzenia
+        if: inputs.run_apply && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/production" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]] | length')" \
+            || reviewers=0
+          if ! [[ "$reviewers" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Environment production nie ma wymaganych recenzentów. Ustaw ich przed wdrożeniem."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        working-directory: terraform
+        run: |
+          terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+
+      - name: terraform plan
+        working-directory: terraform
+        run: terraform plan -no-color -out="$RUNNER_TEMP/tfplan"
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        if: inputs.run_apply && github.ref == 'refs/heads/main'
+
+      # Plan zawiera hasła jawnym tekstem, a artefakty publicznego repo może pobrać
+      # każdy zalogowany użytkownik. Dlatego trafia do prywatnego bucketu na state.
+      - name: Zapisz plan w buckecie na state
+        id: upload
+        if: inputs.run_apply && github.ref == 'refs/heads/main'
+        run: |
+          suffix="plans/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tfplan"
+          gcloud storage cp "$RUNNER_TEMP/tfplan" "gs://$TF_STATE_BUCKET/$suffix"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: Terraform apply
+    needs: plan
+    if: inputs.run_apply && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production # czeka na zatwierdzenie człowieka
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        working-directory: terraform
+        run: |
+          terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+
+      # Wykonuje dokładnie ten plan, który zobaczył zatwierdzający. Bez
+      # `terraform refresh` przed apply, bo unieważniłby zapisany plan.
+      - name: terraform apply
+        working-directory: terraform
+        env:
+          PLAN_SUFFIX: ${{ needs.plan.outputs.plan_uri_suffix }}
+        run: |
+          gcloud storage cp "gs://$TF_STATE_BUCKET/$PLAN_SUFFIX" "$RUNNER_TEMP/tfplan"
+          terraform apply -no-color "$RUNNER_TEMP/tfplan"
+
+      - name: Usuń zapisany plan
+        if: always()
+        env:
+          PLAN_SUFFIX: ${{ needs.plan.outputs.plan_uri_suffix }}
+        run: gcloud storage rm "gs://$TF_STATE_BUCKET/$PLAN_SUFFIX"
+
+  # !cancelled() pozwala uruchomić sam smoke test, gdy apply jest pominięty.
+  # Nieudany albo odrzucony apply blokuje ten job.
+  smoke-test:
+    name: Smoke test
+    needs: [plan, apply]
+    if: >-
+      !cancelled() &&
+      inputs.run_smoke_test &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.result == 'success' &&
+      (needs.apply.result == 'success' ||
+       (needs.apply.result == 'skipped' && !inputs.run_apply))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # Init tylko po to, żeby odczytać adres mastera ze state.
+      - name: Smoke test
+        env:
+          # Po apply master instaluje klaster jeszcze kilkanaście minut.
+          SMOKE_TIMEOUT: ${{ inputs.run_apply && '1800' || '60' }}
+        run: |
+          terraform -chdir=terraform init -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="prefix=$TF_STATE_PREFIX"
+          master_ip="$(terraform -chdir=terraform output -raw master_external_ip)"
+          bash scripts/smoke-test.sh "$master_ip"

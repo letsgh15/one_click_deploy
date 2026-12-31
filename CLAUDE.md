@@ -67,6 +67,7 @@ Wersje chartów są wpisane w trzech miejscach: `master-init.sh`, `green-blue-sw
 
 ```bash
 # Terraform (plan wymaga wartości zmiennych: TF_VAR_project_id, TF_VAR_*_password)
+terraform -chdir=terraform init -backend-config="bucket=<BUCKET_NA_STATE>" -backend-config="prefix=terraform/state"
 terraform -chdir=terraform plan -input=false
 terraform -chdir=terraform output
 terraform -chdir=terraform state list
@@ -90,6 +91,16 @@ Log startu VM-ki: `/var/log/master-init.log` na masterze, `/var/log/worker-init.
 
 Niektóre odczyty ujawniają sekrety, więc ich nie wypisuj: `terraform state pull`/`show`, `helm get values`, `kubectl get secret -o yaml`, `gcloud compute instances describe` (hasła są w metadanych mastera) oraz zawartość bucketu `*-bootstrap` (`admin.conf` i token dołączania).
 
+## Wdrożenie (`.github/workflows/deploy.yml`)
+
+Tylko `workflow_dispatch`: `lint` → `plan` → `apply` → `smoke-test`. Bez zaznaczonych pól kończy się na planie. `apply` (`run_apply`) i `smoke-test` (`run_smoke_test`) działają tylko na `main`, a `apply` czeka na zatwierdzenie w environment `production`. Lista sekretów i kroki administratora są w README.
+
+- Job `plan` przerywa wdrożenie, gdy `production` nie ma wymaganych recenzentów, bo GitHub tworzy brakujące environment bez ochrony. Nie usuwaj tej kontroli.
+- Plan zawiera hasła jawnym tekstem, a repo jest publiczne. Przekazuj go przez bucket na state (`plans/`), nigdy przez `upload-artifact`.
+- `apply` wykonuje zapisany plan. Nie dodawaj przed nim `terraform refresh`, bo unieważni plan. Po nieudanym `apply` uruchom workflow od nowa, a nie sam nieudany job.
+- Smoke test to `scripts/smoke-test.sh <master-ip>`; tylko odczytuje endpointy HTTP. Po `apply` czeka do 30 minut na `master-init.sh`.
+- Wersja Terraforma jest wpisana w `lint.yml` i `deploy.yml`, a prefix state w `deploy.yml` i `scripts/tf-env.sh`. Zmieniaj je razem.
+
 ## Architektura
 
 Wdrożenie przebiega w dwóch etapach. Terraform tworzy sieć, buckety i VM-ki, a resztę robią skrypty startowe na samych maszynach:
@@ -102,7 +113,7 @@ Powiązania, których nie widać w jednym pliku:
 
 - **Zduplikowana konfiguracja.** `master-init.sh` nie czyta katalogów `helm/` ani `k8s/`: ma własne kopie values i manifestów w heredocach oraz flagach `--set`. Z plików `helm/airflow/values-{green,blue}.yaml` korzysta tylko `green-blue-switch.sh deploy`. Zmiana JupyterHuba, monitoringu, alertów lub Service `airflow-active` wymaga edycji w obu miejscach.
 - **Zmiana skryptu startowego nie przebudowuje VM-ki.** Terraform aktualizuje metadane w miejscu, a skrypt uruchamia się przy każdym starcie maszyny i nie jest idempotentny (`kubeadm init`, `helm install`).
-- **Nowy parametr dla mastera** przechodzi przez: `terraform/variables.tf` → `metadata` w `terraform/vms.tf` → `curl` na początku `master-init.sh`; hasła dodatkowo przez `required_vars` i `-var` w `deploy.sh`.
+- **Nowy parametr dla mastera** przechodzi przez: `terraform/variables.tf` → `metadata` w `terraform/vms.tf` → `curl` na początku `master-init.sh`; hasła dodatkowo przez `scripts/tf-env.sh` (`TF_VAR_*` z `.env`, wspólne dla `deploy.sh` i `destroy.sh`) oraz `env` joba `plan` i sekret w `deploy.yml`.
 - **Green-blue.** Service `airflow-active` (NodePort 30080) wybiera pody po etykietach `component: webserver` i `slot`. Etykieta `slot` pochodzi z `labels.slot` w values i skrypt szuka po niej deploymentów, więc nie wolno jej usunąć. Scheduler w slocie standby ma 0 replik, a `switch` go skaluje.
 - **Wspólna baza.** Oba sloty używają jednego Postgresa. Slot blue ma nowszą wersję Airflow (2.10.2) niż green (2.9.2), więc jego wdrożenie migruje wspólną bazę, a `rollback` przełącza tylko ruch i scheduler — nie cofa schematu.
 - **DAG-i** są czytane z hostPath `/opt/airflow/dags`, który istnieje tylko na masterze. `master-init.sh` przypina pody do mastera przez `nodeSelector`, ale `values-{green,blue}.yaml` tego nie robią.
@@ -110,14 +121,14 @@ Powiązania, których nie widać w jednym pliku:
 - **Sztywne odwołania do slotu green:** `AIRFLOW_HOST` w JupyterHubie i cel scrape'owania w OTel Collectorze wskazują `airflow-green-webserver`, także po przełączeniu na blue.
 - **Lista analityków** jest w `terraform/variables.tf` (`analitycy`) i osobno w `allowed_users` JupyterHuba (`master-init.sh` i `helm/jupyterhub/values.yaml`).
 - **Porty NodePort** muszą być też w regule `allow_ui` w `terraform/network.tf`.
-- **State Terraforma jest lokalny** (brak bloku `backend`). Bez pliku state `plan` pokazuje tworzenie wszystkiego od zera.
+- **State Terraforma leży w GCS**, a blok `backend "gcs" {}` jest celowo pusty: bucket i prefix przychodzą przez `-backend-config`. Wcześniejszy lokalny state migruje administrator przed pierwszym uruchomieniem CI. Bez tego `plan` pokazuje tworzenie wszystkiego od zera.
+- **Klucz SSH:** CI przekazuje treść w `ssh_public_key` (`vars.SSH_PUBLIC_KEY`). Gdy jest pusta, Terraform czyta plik z `ssh_pub_key_path`.
 
 ## Znane problemy
 
 - `master-init.sh` przypina pody do mastera, ale nie zdejmuje domyślnego taintu control-plane z kubeadm ani nie ustawia `tolerations`.
 - Hasła są zapisane na stałe w `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
 - Hasło admina JupyterHuba (`JUPYTERHUB_ADMIN_PASSWORD`) nie jest nigdzie używane: DummyAuthenticator ma jedno wspólne hasło, to dla analityków.
-- `destroy.sh` nie przekazuje wymaganych zmiennych z hasłami, więc Terraform o nie zapyta.
 - Output `airflow_ui` podaje port 8080, a UI działa na 30080. `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
 - `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.
 - README odwołuje się do nieistniejących plików: `.env.example`, `Datasets/` i czterech dokumentów `*.md`. Podaje też Airflow 2.9.1, a `master-init.sh` nie przypina wersji i instaluje domyślną z charta 1.15.0 (2.9.3).
