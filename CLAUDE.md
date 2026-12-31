@@ -103,6 +103,10 @@ Tylko `workflow_dispatch`: `lint` → `plan` → `apply` → `smoke-test`. Bez z
 - Prefix state musi być unikalny w buckecie. Ten sam bucket i prefix w dwóch projektach to wspólny state, czyli plan usunięcia cudzych zasobów.
 - Wersja Terraforma jest wpisana w `lint.yml` i `deploy.yml`, a prefix state w `deploy.yml` i `scripts/tf-env.sh`. Zmieniaj je razem.
 
+## Ochrona `main`
+
+Reguły są w `.github/rulesets/main-protection.json`: zmiany tylko przez PR z zielonymi czterema jobami lintu, bez force push. Zmiana nazwy joba w `lint.yml` wymaga zmiany nazwy w regułach, inaczej PR-ów nie da się zmergować. Plik nie działa sam, administrator wgrywa go przez API.
+
 ## Architektura
 
 Wdrożenie przebiega w dwóch etapach. Terraform tworzy sieć, buckety i VM-ki, a resztę robią skrypty startowe na samych maszynach:
@@ -118,8 +122,9 @@ Powiązania, których nie widać w jednym pliku:
 - **Nowy parametr dla mastera** przechodzi przez: `terraform/variables.tf` → `metadata` w `terraform/vms.tf` → `curl` na początku `master-init.sh`; hasła dodatkowo przez `scripts/tf-env.sh` (`TF_VAR_*` z `.env`, wspólne dla `deploy.sh` i `destroy.sh`) oraz `env` joba `plan` i sekret w `deploy.yml`.
 - **Green-blue.** Service `airflow-active` (NodePort 30080) wybiera pody po etykietach `component: webserver` i `slot`. Etykieta `slot` pochodzi z `labels.slot` w values i skrypt szuka po niej deploymentów, więc nie wolno jej usunąć. Scheduler w slocie standby ma 0 replik, a `switch` go skaluje.
 - **Wspólna baza.** Oba sloty używają jednego Postgresa. Slot blue ma nowszą wersję Airflow (2.10.2) niż green (2.9.2), więc jego wdrożenie migruje wspólną bazę, a `rollback` przełącza tylko ruch i scheduler — nie cofa schematu.
-- **DAG-i** są czytane z hostPath `/opt/airflow/dags`, który istnieje tylko na masterze. `master-init.sh` przypina pody do mastera przez `nodeSelector`, ale `values-{green,blue}.yaml` tego nie robią.
-- **Katalog `dags/` nie jest nigdzie wdrażany automatycznie.** DAG-i analityków generuje szablon w `master-init.sh` (ta sama logika co w `dags/analityk_gcs_runner.py`). Bucket `*-dags` przechowuje skrypty, które te DAG-i pobierają; jego nazwę biorą ze zmiennej Airflow `dag_bucket`, której nic nie ustawia (`master-init.sh` nie czyta metadanej `tf_dag_bucket`).
+- **Airflow instalujemy z `--wait`**, więc `migrateDatabaseJob` i `createUserJob` muszą mieć `useHelmHooks: false`. Inaczej pody czekają na migrację, a migracja na pody.
+- **DAG-i** są czytane z hostPath `/opt/airflow/dags`, który istnieje tylko na masterze. Dlatego pody Airflow i serwery JupyterHuba mają `nodeSelector` na mastera i tolerancję na jego taint. Nowy komponent montujący DAG-i potrzebuje obu ustawień.
+- **Katalog `dags/` nie jest nigdzie wdrażany automatycznie.** DAG-i analityków generuje szablon w `master-init.sh` (ta sama logika co w `dags/analityk_gcs_runner.py`). Bucket `*-dags` przechowuje skrypty, które te DAG-i pobierają; jego nazwę biorą ze zmiennej Airflow `dag_bucket`, którą ustawia `master-init.sh`.
 - **Sztywne odwołania do slotu green:** `AIRFLOW_HOST` w JupyterHubie i cel scrape'owania w OTel Collectorze wskazują `airflow-green-webserver`, także po przełączeniu na blue.
 - **Lista analityków** jest w `terraform/variables.tf` (`analitycy`) i osobno w `allowed_users` JupyterHuba (`master-init.sh` i `helm/jupyterhub/values.yaml`).
 - **Porty NodePort** muszą być też w regule `allow_ui` w `terraform/network.tf`.
@@ -128,13 +133,12 @@ Powiązania, których nie widać w jednym pliku:
 
 ## Znane problemy
 
-- `master-init.sh` przypina pody do mastera, ale nie zdejmuje domyślnego taintu control-plane z kubeadm ani nie ustawia `tolerations`.
-- Hasła są zapisane na stałe w `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`, a `values-{green,blue}.yaml` mają hasło admina `admin`. Nie powielaj ich i nie cytuj.
+- Hasła są zapisane na stałe w `stress_test.py` i `helm/monitoring/kube-prometheus-values.yaml`. Nie powielaj ich i nie cytuj.
 - Hasło admina JupyterHuba (`JUPYTERHUB_ADMIN_PASSWORD`) nie jest nigdzie używane: DummyAuthenticator ma jedno wspólne hasło, to dla analityków.
 - Output `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
 - `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.
 - README odwołuje się do nieistniejących plików: `.env.example`, `Datasets/` i czterech dokumentów `*.md`. Podaje też Airflow 2.9.1, a `master-init.sh` nie przypina wersji i instaluje domyślną z charta 1.15.0 (2.9.3).
-- `.gitignore` ignoruje `*.json`. Wyjątkami są `helm/**/*.json` i `.claude/settings.json`; inne pliki JSON wymagają kolejnego wyjątku. `.claude/settings.local.json` celowo pozostaje ignorowany.
+- `.gitignore` ignoruje `*.json`. Wyjątkami są `helm/**/*.json`, `.claude/settings.json` i `.github/rulesets/*.json`; inne pliki JSON wymagają kolejnego wyjątku. `.claude/settings.local.json` celowo pozostaje ignorowany.
 
 ## Commity: Conventional Commits
 

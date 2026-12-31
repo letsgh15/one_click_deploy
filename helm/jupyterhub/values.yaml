@@ -49,6 +49,14 @@ singleuser:
       - name: airflow-dags
         mountPath: /home/jovyan/airflow-dags
 
+  # Katalog /opt/airflow/dags istnieje tylko na masterze
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  extraTolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+
   lifecycleHooks:
     postStart:
       exec:
