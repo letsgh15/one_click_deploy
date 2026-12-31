@@ -8,6 +8,10 @@ on:
         description: "Wykonaj terraform apply (wymaga zatwierdzenia w environment production)"
         type: boolean
         default: false
+      recreate_vms:
+        description: "UWAGA: usuń i utwórz VM-ki od nowa. Kasuje klaster, bazę Airflow i pliki analityków"
+        type: boolean
+        default: false
       run_smoke_test:
         description: "Sprawdź bucket na DAG-i i gotowość Airflow"
         type: boolean
@@ -112,7 +116,16 @@ jobs:
 
       - name: terraform plan
         working-directory: terraform
-        run: terraform plan -no-color -out="$RUNNER_TEMP/tfplan"
+        env:
+          RECREATE_VMS: ${{ inputs.recreate_vms }}
+        run: |
+          args=()
+          if [[ "$RECREATE_VMS" == "true" ]]; then
+            args+=(-replace=google_compute_instance.master)
+            args+=('-replace=google_compute_instance.worker["1"]')
+            args+=('-replace=google_compute_instance.worker["2"]')
+          fi
+          terraform plan -no-color -out="$RUNNER_TEMP/tfplan" "${args[@]}"
 
       # Plan zawiera hasła jawnym tekstem, a artefakty publicznego repo może pobrać
       # każdy zalogowany użytkownik. Dlatego artefakt jest zaszyfrowany.
