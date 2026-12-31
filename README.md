@@ -104,6 +104,7 @@ echo $AIRFLOW_ADMIN_PASSWORD
 | Zmienna | Opis | Przykład |
 |---------|------|---------|
 | `PROJECT_ID` | GCP Project ID | `my-gcp-project` |
+| `TF_STATE_BUCKET` | Prywatny bucket GCS na state Terraforma | `my-gcp-project-tfstate` |
 | `REGION` | Region GCP | `europe-west1` |
 | `ZONE` | Strefa GCP | `europe-west1-b` |
 | `AIRFLOW_ADMIN_PASSWORD` | Hasło admina Airflow | Silne hasło min. 12 znaków |
@@ -142,10 +143,12 @@ vim .env
 
 Wymagane zmienne w `.env`:
 - `PROJECT_ID` — GCP Project ID
-- `REGION` — region GCP
+- `TF_STATE_BUCKET` — bucket GCS na state Terraforma
+- `REGION`, `ZONE` — region i strefa GCP
 - `AIRFLOW_ADMIN_PASSWORD` — hasło do admina Airflow
 - `AIRFLOW_ANALYST_PASSWORD` — hasło dla kont analityków
 - `JUPYTERHUB_ADMIN_PASSWORD` — hasło admin JupyterHub
+- `JUPYTERHUB_ANALYST_PASSWORD` — hasło analityków w JupyterHub
 - `GRAFANA_ADMIN_PASSWORD` — hasło admin Grafana
 
 ```bash
@@ -242,21 +245,65 @@ gsutil -m cp scripts/*.py gs://{project}-airflow-spark-dags/dags/admin/
 ```bash
 cd terraform
 
-# Inicjalizacja
-terraform init
+# Inicjalizacja (state leży w GCS)
+terraform init \
+  -backend-config="bucket=$TF_STATE_BUCKET" \
+  -backend-config="prefix=terraform/state"
 
-# Plan zmian
-terraform plan -var="project_id=$PROJECT_ID"
-
-# Apply (automatycznie w deploy.sh)
-terraform apply -var="project_id=$PROJECT_ID" -auto-approve
+# Plan zmian — projekt i hasła przekaż jako zmienne TF_VAR_*
+export TF_VAR_project_id="$PROJECT_ID"
+export TF_VAR_airflow_admin_password="$AIRFLOW_ADMIN_PASSWORD"
+export TF_VAR_airflow_analyst_password="$AIRFLOW_ANALYST_PASSWORD"
+export TF_VAR_jupyterhub_admin_password="$JUPYTERHUB_ADMIN_PASSWORD"
+export TF_VAR_jupyterhub_analyst_password="$JUPYTERHUB_ANALYST_PASSWORD"
+export TF_VAR_grafana_admin_password="$GRAFANA_ADMIN_PASSWORD"
+terraform plan
 
 # Wyświetl outputy
 terraform output
-
-# Zniszcz wszystko
-terraform destroy -var="project_id=$PROJECT_ID"
 ```
+
+Zmiany wdraża GitHub Actions (poniżej). `scripts/deploy.sh` i `scripts/destroy.sh` ustawiają backend i zmienne `TF_VAR_*` same, na podstawie `.env`.
+
+### Wdrożenie przez GitHub Actions
+
+Workflow **Deploy** (`.github/workflows/deploy.yml`) uruchamia się ręcznie: Actions → Deploy → Run workflow. Bez zaznaczonych pól robi tylko lint i plan.
+
+| Pole | Domyślnie | Działanie |
+|------|-----------|-----------|
+| `run_apply` | wyłączone | Po zatwierdzeniu w environment `production` wykonuje zapisany plan |
+| `run_smoke_test` | wyłączone | Sprawdza, czy Airflow, JupyterHub, Grafana i Prometheus odpowiadają |
+
+Oba działają tylko na `main`. Smoke test łączy się z runnera GitHuba, więc wymaga, żeby `allowed_cidr` go wpuszczał.
+
+**Konfiguracja przed pierwszym uruchomieniem (administrator):**
+
+1. Utwórz prywatny bucket GCS na state, z włączonym wersjonowaniem. State i zapisane plany zawierają hasła, więc ogranicz do niego dostęp.
+2. Jeśli istnieje lokalny plik `terraform/terraform.tfstate`, przenieś go. Bez tego CI zaplanuje utworzenie całej infrastruktury od nowa:
+
+   ```bash
+   cd terraform
+   cp terraform.tfstate ~/terraform.tfstate.przed-migracja
+   terraform init -migrate-state \
+     -backend-config="bucket=$TF_STATE_BUCKET" \
+     -backend-config="prefix=terraform/state"
+   terraform state list   # powinno pokazać istniejące zasoby
+   ```
+
+3. Skonfiguruj logowanie GitHub Actions do GCP przez Workload Identity Federation, ograniczone do tego repozytorium.
+4. W Settings → Environments utwórz `production` z wymaganymi recenzentami (Required reviewers) i dostępem tylko z `main`. Bez recenzentów workflow przerwie wdrożenie.
+5. W Settings → Secrets and variables → Actions ustaw:
+
+| Nazwa | Rodzaj | Opis |
+|-------|--------|------|
+| `WIF_PROVIDER` | sekret | Pełna nazwa providera Workload Identity |
+| `WIF_SERVICE_ACCOUNT` | sekret | E-mail konta usługi dla CI |
+| `TF_STATE_BUCKET` | sekret | Nazwa bucketu na state |
+| `GCP_PROJECT_ID` | sekret | GCP Project ID |
+| `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_ANALYST_PASSWORD` | sekret | Hasła Airflow |
+| `JUPYTERHUB_ADMIN_PASSWORD`, `JUPYTERHUB_ANALYST_PASSWORD` | sekret | Hasła JupyterHub |
+| `GRAFANA_ADMIN_PASSWORD` | sekret | Hasło Grafany |
+| `SSH_PUBLIC_KEY` | zmienna | Treść publicznego klucza SSH |
 
 ### Zmienne Terraform
 
@@ -271,7 +318,8 @@ Domyślne wartości w `terraform/variables.tf`:
 | `master_machine_type` | `e2-standard-2` | 2 vCPU, 8 GB RAM |
 | `worker_machine_type` | `e2-standard-4` | 4 vCPU, 16 GB RAM × 2 nodes |
 | `allowed_cidr` | `0.0.0.0/0` | CIDR dla dostępu SSH |
-| `ssh_pub_key_path` | `~/.ssh/id_ed25519.pub` | Publiczny klucz SSH |
+| `ssh_public_key` | puste | Treść publicznego klucza SSH (używana w CI) |
+| `ssh_pub_key_path` | `~/.ssh/id_ed25519.pub` | Plik z kluczem, gdy `ssh_public_key` jest puste |
 
 ---
 
@@ -535,9 +583,6 @@ kubectl port-forward -n monitoring svc/kube-prom-kube-prometheus-stack-prometheu
 # Usuń całą infrastrukturę
 ./scripts/destroy.sh $PROJECT_ID
 
-# Lub ręcznie
-cd terraform
-terraform destroy -var="project_id=$PROJECT_ID"
 ```
 
 ---
