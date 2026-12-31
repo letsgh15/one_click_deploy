@@ -80,16 +80,17 @@ resource "google_compute_instance" "master" {
 
 # ── Worker nodes (Spark + Airflow workery) ────────────────────────────────────
 locals {
+  # Limit CPUS_ALL_REGIONS w projekcie to 8: master 2 + worker-1 2 + worker-2 4
   worker_config = {
-    "1" = { region = "europe-west4", zone = "europe-west4-a" }
-    "2" = { region = "europe-central2", zone = "europe-central2-a" }
+    "1" = { region = "europe-west4", zone = "europe-west4-a", machine_type = "e2-standard-2" }
+    "2" = { region = "europe-central2", zone = "europe-central2-a", machine_type = var.worker_machine_type }
   }
 }
 
 resource "google_compute_instance" "worker" {
   for_each     = local.worker_config
   name         = "${var.course_name}-worker-${each.key}"
-  machine_type = var.worker_machine_type
+  machine_type = each.value.machine_type
   zone         = each.value.zone
   tags         = ["course-node"]
 

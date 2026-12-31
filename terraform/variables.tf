@@ -40,7 +40,7 @@ variable "master_machine_type" {
 # workerzy: Airflow workery + Spark executory
 variable "worker_machine_type" {
   type    = string
-  default = "e2-standard-4" # 4 vCPU, 16 GB × 2 nody = 8 vCPU / 32 GB łącznie
+  default = "e2-standard-4" # 4 vCPU, 16 GB — tylko worker-2, worker-1 ma stały rozmiar (vms.tf)
 }
 
 variable "allowed_cidr" {
