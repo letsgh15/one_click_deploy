@@ -7,7 +7,7 @@ TF_ENV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck disable=SC2034 # używane w skryptach, które wczytują ten plik
 TF_DIR="$TF_ENV_ROOT/terraform"
 # Ten sam prefix co TF_STATE_PREFIX w .github/workflows/deploy.yml
-TF_STATE_PREFIX="terraform/state"
+TF_STATE_PREFIX="one-click-deploy/state"
 
 load_tf_env() {
   local project_id="$1" var
