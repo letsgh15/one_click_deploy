@@ -6,7 +6,7 @@ META="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 H="Metadata-Flavor: Google"
 JOIN_BUCKET=$(curl -sf "$META/tf_join_bucket" -H "$H")
 WORKER_ID=$(curl -sf   "$META/tf_worker_id"   -H "$H")
-K8S_VERSION="1.29"
+K8S_VERSION="1.36" # ta sama wersja co w master-init.sh
 
 log() { echo "[$(date '+%H:%M:%S')] worker-$WORKER_ID: $*"; }
 

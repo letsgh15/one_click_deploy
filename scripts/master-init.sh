@@ -12,10 +12,14 @@ AIRFLOW_ANALYST_PASSWORD=$(curl -sf "$META/tf_airflow_analyst_password" -H "$H")
 JUPYTERHUB_ANALYST_PASSWORD=$(curl -sf "$META/tf_jupyterhub_analyst_password" -H "$H")
 GRAFANA_ADMIN_PASSWORD=$(curl -sf "$META/tf_grafana_admin_password" -H "$H")
 
-K8S_VERSION="1.29"
+K8S_VERSION="1.36" # ta sama wersja co w worker-join.sh
+CALICO_VERSION="v3.33.1" # musi wspierać K8S_VERSION
 POD_CIDR="192.168.0.0/16"
 
 log() { echo "[$(date '+%H:%M:%S')] $*"; }
+
+# Po odtworzeniu maszyn workery nie mogą użyć polecenia dołączania ze starego klastra
+gsutil -q rm "gs://$JOIN_BUCKET/join-command.sh" || true
 
 # ── 1. System deps ─────────────────────────────────────────────────────────────
 log "Aktualizacja systemu..."
@@ -76,7 +80,7 @@ kubeadm init \
   --apiserver-advertise-address="$INTERNAL_IP" \
   --apiserver-cert-extra-sans="$EXTERNAL_IP,$INTERNAL_IP" \
   --pod-network-cidr="$POD_CIDR" \
-  --kubernetes-version="v${K8S_VERSION}.0"
+  --kubernetes-version="stable-${K8S_VERSION}"
 
 mkdir -p /root/.kube /home/ubuntu/.kube
 cp /etc/kubernetes/admin.conf /root/.kube/config
@@ -87,7 +91,7 @@ export KUBECONFIG=/root/.kube/config
 
 # ── 5. CNI: Calico ─────────────────────────────────────────────────────────────
 log "Instalacja Calico CNI..."
-kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.0/manifests/calico.yaml
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml
 
 # ── 6. Zapisz join-command do GCS ─────────────────────────────────────────────
 log "Zapis join-command do GCS..."

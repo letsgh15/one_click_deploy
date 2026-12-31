@@ -70,7 +70,7 @@ Zautomatyzowana infrastruktura kursu Apache Airflow na Kubernetes w Google Cloud
 
 - **Narzędzia lokalnie:**
   - `terraform` >= 1.5
-  - `kubectl` >= 1.29
+  - `kubectl` >= 1.35
   - `helm` >= 3.x
   - `gcloud` CLI
   - SSH key (`~/.ssh/id_ed25519.pub`)
@@ -272,9 +272,10 @@ Workflow **Deploy** (`.github/workflows/deploy.yml`) uruchamia się ręcznie: Ac
 | Pole | Domyślnie | Działanie |
 |------|-----------|-----------|
 | `run_apply` | wyłączone | Po zatwierdzeniu w environment `production` wykonuje zapisany plan |
+| `recreate_vms` | wyłączone | Dodaje do planu odtworzenie wszystkich VM-ek. **Kasuje klaster, bazę Airflow i pliki analityków** |
 | `run_smoke_test` | wyłączone | Sprawdza bucket na DAG-i i czeka, aż `http://<IP>:30080/health` zgłosi gotowość |
 
-Oba działają tylko na `main`. Smoke test łączy się z runnera GitHuba, więc wymaga, żeby `allowed_cidr` go wpuszczał.
+Apply i smoke test działają tylko na `main`. Zmiana `master-init.sh` lub `worker-join.sh` działa dopiero na odtworzonych maszynach, stąd `recreate_vms`. Projekt potrzebuje 8 procesorów (limit `CPUS_ALL_REGIONS`). Smoke test łączy się z runnera GitHuba, więc wymaga, żeby `allowed_cidr` go wpuszczał.
 
 **Konfiguracja przed pierwszym uruchomieniem (administrator):**
 
@@ -317,7 +318,7 @@ Domyślne wartości w `terraform/variables.tf`:
 | `zone` | `europe-west1-b` | Strefa dla mastera |
 | `course_name` | `airflow-spark-course` | Prefix dla zasobów |
 | `master_machine_type` | `e2-standard-2` | 2 vCPU, 8 GB RAM |
-| `worker_machine_type` | `e2-standard-4` | 4 vCPU, 16 GB RAM × 2 nodes |
+| `worker_machine_type` | `e2-standard-4` | worker-2: 4 vCPU, 16 GB RAM (worker-1 ma stałe `e2-standard-2`) |
 | `allowed_cidr` | `0.0.0.0/0` | CIDR dla dostępu SSH |
 | `ssh_public_key` | puste | Treść publicznego klucza SSH (używana w CI) |
 | `ssh_pub_key_path` | `~/.ssh/id_ed25519.pub` | Plik z kluczem, gdy `ssh_public_key` jest puste |
