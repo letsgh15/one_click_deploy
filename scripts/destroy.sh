@@ -8,12 +8,14 @@ if [[ -z "$PROJECT_ID" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TF_DIR="$SCRIPT_DIR/../terraform"
+source "$SCRIPT_DIR/tf-env.sh"
+load_tf_env "$PROJECT_ID"
 
 echo "UWAGA: To usunie cały klaster i dane kursu!"
 read -r -p "Wpisz 'kasuj' żeby potwierdzić: " CONFIRM
 [[ "$CONFIRM" != "kasuj" ]] && echo "Anulowano." && exit 0
 
 cd "$TF_DIR"
-terraform destroy -var="project_id=$PROJECT_ID" -auto-approve
+tf_init
+terraform destroy -auto-approve
 echo "Klaster usunięty."
