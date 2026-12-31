@@ -17,6 +17,19 @@ Lokalnie **nie uruchamiaj**:
 - `kubectl apply|create|delete|patch|edit|scale|rollout restart|exec`, `helm install|upgrade|rollback|uninstall`;
 - modyfikujących poleceń `gcloud` i `gsutil` (create, delete, update, IAM, `cp`, `rm`, `rsync` itd.) ani zmian przez SSH na VM-kach.
 
+### Blokada w `.claude/settings.json`
+
+Większość tej listy wymusza `permissions.deny` w `.claude/settings.json`: modyfikujące polecenia `terraform`, `gcloud`, `gsutil`, `kubectl` i `helm`, skrypty `deploy.sh` i `destroy.sh`, akcje `deploy`, `switch` i `rollback` skryptu `green-blue-switch.sh` oraz odczyt `.env`. Odczyt i lint działają dalej, w tym `green-blue-switch.sh status`, `bash -n scripts/deploy.sh` i `cat .env.example`. Nie obchodź blokady innym zapisem polecenia. Gdy zablokuje coś potrzebnego, powiedz o tym użytkownikowi.
+
+Przy zmianie reguł pamiętaj:
+
+- Końcowe ` *` obejmuje też polecenie bez argumentów tylko wtedy, gdy jest jedyną gwiazdką w regule. `Bash(terraform apply *)` łapie samo `terraform apply`, ale `Bash(terraform -* apply *)` nie łapie `terraform -chdir=terraform apply`. Dlatego takie reguły kończą się na `apply*` albo występują parami (`X` i `X *`).
+- Polecenia łączone przez `&&`, `;` i `|` Claude Code dzieli sam i sprawdza każdą część osobno.
+- `deny` ma pierwszeństwo przed `allow`, więc zbyt szerokiej reguły nie da się poluzować wyjątkiem. `Bash(*deploy.sh*)` zablokowałoby także `shellcheck` i `cat`.
+- `kubectl -* run*` zablokowałoby logi podów `run-script-*`, stąd pary reguł dla `kubectl`.
+
+Reguły dopasowują tekst polecenia, więc nie są granicą bezpieczeństwa: nie obejmują m.in. `/usr/bin/terraform apply`, `sudo terraform apply`, `bash -c 'terraform apply'`, zmian przez `gcloud compute ssh` ani odczytu `.env` z wnętrza innego programu. Nie blokują też `master-init.sh` i `worker-join.sh`. Tam obowiązuje sama zasada powyżej.
+
 ## Polecenia
 
 ### Lint
@@ -107,7 +120,7 @@ Powiązania, których nie widać w jednym pliku:
 - Output `airflow_ui` podaje port 8080, a UI działa na 30080. `spark_master_ui` i `stress_test.py` dotyczą Sparka, którego ten projekt nie instaluje.
 - `notebooks/airflow_helper.py` wywołuje DAG `analityk_run_script`, a istniejące DAG-i to `run_script_<analityk>` i `admin_run_script`.
 - README odwołuje się do nieistniejących plików: `.env.example`, `Datasets/` i czterech dokumentów `*.md`. Podaje też Airflow 2.9.1, a `master-init.sh` nie przypina wersji i instaluje domyślną z charta 1.15.0 (2.9.3).
-- `.gitignore` ignoruje `*.json`, więc np. `.claude/settings.json` wymaga `git add -f` albo wyjątku.
+- `.gitignore` ignoruje `*.json`. Wyjątkami są `helm/**/*.json` i `.claude/settings.json`; inne pliki JSON wymagają kolejnego wyjątku. `.claude/settings.local.json` celowo pozostaje ignorowany.
 
 ## Commity: Conventional Commits
 
