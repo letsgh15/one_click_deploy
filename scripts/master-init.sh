@@ -5,6 +5,7 @@ exec > /var/log/master-init.log 2>&1
 META="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 H="Metadata-Flavor: Google"
 JOIN_BUCKET=$(curl -sf "$META/tf_join_bucket" -H "$H")
+DAG_BUCKET=$(curl -sf "$META/tf_dag_bucket" -H "$H")
 ANALITYCY=$(curl -sf    "$META/tf_analitycy"     -H "$H")
 AIRFLOW_ADMIN_PASSWORD=$(curl -sf "$META/tf_airflow_admin_password" -H "$H")
 AIRFLOW_ANALYST_PASSWORD=$(curl -sf "$META/tf_airflow_analyst_password" -H "$H")
@@ -102,7 +103,8 @@ curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 |
 log "Instalacja local-path-provisioner (StorageClass)..."
 kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.28/deploy/local-path-storage.yaml
 kubectl patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
-kubectl rollout status deployment/local-path-provisioner -n local-path-storage --timeout=60s
+# Master przyjmuje tylko pody z tolerancją, więc provisioner czeka na pierwszego workera.
+kubectl rollout status deployment/local-path-provisioner -n local-path-storage --timeout=15m
 
 # ── 10. Postgres (oficjalny obraz, bundled bitnami ma broken tagi) ─────────────
 log "Stawianie Postgres..."
@@ -188,6 +190,7 @@ helm repo update
 # hostPath — katalog DAGów z mastera montowany bezpośrednio do podów.
 # Wszystkie komponenty Airflow (w tym KubernetesExecutor worker pods) pinowane
 # do mastera przez nodeSelector, bo katalog /opt/airflow/dags istnieje tylko tam.
+# Tolerancja jest potrzebna, bo kubeadm blokuje zwykłe pody na masterze.
 cat <<EOF > /tmp/airflow-values.yaml
 dags:
   persistence:
@@ -198,6 +201,10 @@ dags:
 scheduler:
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
@@ -210,6 +217,10 @@ scheduler:
 webserver:
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
@@ -222,6 +233,10 @@ webserver:
 triggerer:
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
@@ -234,6 +249,10 @@ triggerer:
 workers:
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
@@ -244,6 +263,8 @@ workers:
       mountPath: /opt/airflow/dags
 EOF
 
+# useHelmHooks=false: z --wait hook z migracją ruszyłby dopiero po gotowości podów,
+# a pody czekają na migrację.
 helm install airflow-green apache-airflow/airflow \
   --namespace airflow \
   --version "1.15.0" \
@@ -268,6 +289,8 @@ helm install airflow-green apache-airflow/airflow \
   --set "webserver.defaultUser.firstName=Admin" \
   --set "webserver.defaultUser.lastName=Instructor" \
   --set "labels.slot=green" \
+  --set "createUserJob.useHelmHooks=false" \
+  --set "migrateDatabaseJob.useHelmHooks=false" \
   --timeout 12m \
   --wait
 
@@ -296,6 +319,9 @@ EOF
 # ── 12. Konta analityków + izolacja DAGów przez RBAC ──────────────────────────
 log "Tworzenie kont analityków i izolowanych DAGów w Airflow..."
 AIRFLOW_POD=$(kubectl get pod -n airflow -l component=webserver -o jsonpath='{.items[0].metadata.name}')
+
+# Nazwa bucketu, z którego DAG-i analityków pobierają skrypty
+kubectl exec -n airflow "$AIRFLOW_POD" -c webserver -- airflow variables set dag_bucket "$DAG_BUCKET"
 
 cat <<'PYEOF' > /tmp/setup_analitycy.py
 import json, os, subprocess
@@ -458,6 +484,10 @@ singleuser:
         mountPath: /home/jovyan/airflow-dags
   nodeSelector:
     kubernetes.io/hostname: "$MASTER_HOSTNAME"
+  extraTolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   lifecycleHooks:
     postStart:
       exec:

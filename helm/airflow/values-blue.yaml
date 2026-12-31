@@ -14,6 +14,13 @@ labels:
 
 executor: KubernetesExecutor
 
+# Skrypt używa --wait: jako hook migracja ruszyłaby dopiero po gotowości podów,
+# a pody czekają na migrację.
+migrateDatabaseJob:
+  useHelmHooks: false
+
+# Pody Airflow działają na masterze, bo tylko tam istnieje /opt/airflow/dags.
+
 # Postgres zewnętrzny (StatefulSet postgres w tym samym namespace)
 postgresql:
   enabled: false
@@ -31,6 +38,12 @@ data:
 
 # Scheduler wyłączony dopóki slot nie jest aktywny — unikamy podwójnego schedulera
 scheduler:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   replicas: 0
   extraVolumes:
     - name: dags
@@ -42,17 +55,17 @@ scheduler:
       mountPath: /opt/airflow/dags
 
 webserver:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   replicas: 2
   service:
     type: ClusterIP     # ruch przez airflow-active, nie bezpośrednio
   defaultUser:
-    enabled: true
-    role: Admin
-    username: admin
-    password: admin
-    email: admin@course.local
-    firstName: Admin
-    lastName: Instructor
+    enabled: false    # konto admina tworzy master-init.sh, oba sloty mają wspólną bazę
   extraVolumes:
     - name: dags
       hostPath:
@@ -63,6 +76,12 @@ webserver:
       mountPath: /opt/airflow/dags
 
 triggerer:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
@@ -73,6 +92,12 @@ triggerer:
       mountPath: /opt/airflow/dags
 
 workers:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   extraVolumes:
     - name: dags
       hostPath:
