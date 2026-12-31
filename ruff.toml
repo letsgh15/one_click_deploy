@@ -1,0 +1,13 @@
+target-version = "py311"
+
+[lint]
+select = [
+  "E",   # pycodestyle — błędy
+  "W",   # pycodestyle — ostrzeżenia
+  "F",   # pyflakes (nieużywane importy, niezdefiniowane nazwy)
+  "I",   # isort (kolejność importów)
+  "UP",  # pyupgrade (nowoczesna składnia)
+]
+ignore = [
+  "E501",  # długość linii
+]
